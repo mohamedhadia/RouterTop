@@ -119,12 +119,18 @@ final class Monitor {
     private var history: [String: [(t: TimeInterval, bytes: Int64)]] = [:]
     private var busy = false
     private var nextAttempt = Date.distantPast
+    private var consecutiveTrafficFailures = 0
+    private var reconnectFailures = 0
+    private var hasLoggedInWithCurrentCreds = false
     private(set) var userPaused = false
 
     var totalRate: Double { rows.reduce(0) { $0 + $1.rate } }
 
     func configure(user: String, password: String) {
         credentials = (user, password)
+        hasLoggedInWithCurrentCreds = false
+        reconnectFailures = 0
+        consecutiveTrafficFailures = 0
         resetConnection()
         state = .connecting
         nextAttempt = .distantPast
@@ -134,11 +140,11 @@ final class Monitor {
     func setPaused(_ paused: Bool, reason: String = "Paused") {
         userPaused = paused
         if paused {
-            let c = client
-            client = nil
-            Task { await c?.logout() }
+            dropClient(logout: true)
             state = .paused(reason)
         } else {
+            reconnectFailures = 0
+            consecutiveTrafficFailures = 0
             state = credentials == nil ? .needsSetup : .connecting
             nextAttempt = .distantPast
         }
@@ -146,16 +152,30 @@ final class Monitor {
     }
 
     func logout() async {
-        await client?.logout()
+        let c = client
         client = nil
+        await c?.logout()
+        c?.close()
+    }
+
+    private func dropClient(logout: Bool) {
+        let c = client
+        client = nil
+        guard let c else { return }
+        Task {
+            if logout { await c.logout() }
+            c.close()
+        }
     }
 
     private func resetConnection() {
-        let c = client
-        client = nil
+        dropClient(logout: true)
         history = [:]
         rows = []
-        Task { await c?.logout() }
+    }
+
+    private func reconnectBackoff() -> TimeInterval {
+        Double(min(15 * (1 << min(max(reconnectFailures - 1, 0), 3)), 120))
     }
 
     /// Called every couple of seconds from the main run loop.
@@ -175,6 +195,8 @@ final class Monitor {
         do {
             if client == nil {
                 let c = RouterClient(host: Settings.host)
+                var adopted = false
+                defer { if !adopted { c.close() } }
                 // TP-Link allows one admin at a time. Unless "Take Over Router Login" is on,
                 // wait for whoever is logged in to the router page instead of kicking them out.
                 if !Settings.takeOver, await c.someoneLoggedIn() {
@@ -183,7 +205,8 @@ final class Monitor {
                     return
                 }
                 // Only send the password to the router the user set up.
-                let key = try await c.publicKey().n
+                let pk = try await c.publicKey()
+                let key = pk.n
                 let mac = macAddress(of: Settings.host)          // the requests above refreshed the ARP entry
                 // A saved password only goes to a router with the exact saved key. A MAC address
                 // can be spoofed, so a matching MAC is used only to word the message.
@@ -198,24 +221,61 @@ final class Monitor {
                 }
                 state = .connecting
                 onUpdate()
-                try await c.login(user: creds.user, password: creds.password, expectedKey: key)
+                try await c.login(user: creds.user, password: creds.password, expectedKey: key, prefetchedKey: pk)
                 Settings.routerKey = key                          // remember (or refresh) after a good login
                 if let mac { Settings.routerMAC = mac }
                 if !(try await c.statsEnabled()) { try await c.enableStats() }
+                hasLoggedInWithCurrentCreds = true
+                reconnectFailures = 0
+                consecutiveTrafficFailures = 0
                 client = c
+                adopted = true
             }
-            let samples = try await client!.traffic()
+        } catch RouterError.badLogin {
+            dropClient(logout: false)
+            if hasLoggedInWithCurrentCreds {
+                // Credentials already worked earlier; a rejected login now usually means the
+                // router is temporarily rate-limiting logins. Back off instead of halting forever.
+                reconnectFailures += 1
+                nextAttempt = Date().addingTimeInterval(Double(min(60 * reconnectFailures, 180)))
+                state = .paused("Router temporarily rejected login (rate-limited or busy). Retrying automatically…")
+            } else {
+                nextAttempt = .distantFuture          // stop retrying until the settings change
+                state = .failed("Wrong email/username or password")
+                onLoginRejected(RouterError.badLogin.localizedDescription)
+            }
+            return
+        } catch {
+            dropClient(logout: false)
+            reconnectFailures += 1
+            nextAttempt = Date().addingTimeInterval(reconnectBackoff())
+            state = .failed(error.localizedDescription)
+            return
+        }
+
+        guard let activeClient = client else { return }
+        do {
+            let samples = try await activeClient.traffic()
+            consecutiveTrafficFailures = 0
             record(samples)
             state = .running
-        } catch RouterError.badLogin {
-            client = nil
-            nextAttempt = .distantFuture          // stop retrying until the settings change
-            state = .failed("Wrong email/username or password")
-            onLoginRejected(RouterError.badLogin.localizedDescription)
+        } catch RouterError.sessionEnded {
+            dropClient(logout: false)
+            reconnectFailures += 1
+            nextAttempt = Date().addingTimeInterval(reconnectBackoff())
+            state = .failed(RouterError.sessionEnded.localizedDescription)
         } catch {
-            client = nil
-            nextAttempt = Date().addingTimeInterval(10)
-            state = .failed(error.localizedDescription)
+            consecutiveTrafficFailures += 1
+            if consecutiveTrafficFailures < 3 {
+                // Keep the valid session on transient timeouts instead of hammering login.
+                nextAttempt = Date().addingTimeInterval(5)
+                if rows.isEmpty { state = .connecting }
+            } else {
+                dropClient(logout: true)
+                reconnectFailures += 1
+                nextAttempt = Date().addingTimeInterval(reconnectBackoff())
+                state = .failed(error.localizedDescription)
+            }
         }
     }
 

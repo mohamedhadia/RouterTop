@@ -1,6 +1,9 @@
 // Talks to a TP-Link Archer VR-series router the same way its web admin page does.
 import Foundation
+import os
 import Security
+
+private let log = Logger(subsystem: "io.github.mohamedhadia.routertop", category: "router")
 
 struct DeviceSample {
     let key: String      // MAC address (or IP if no MAC)
@@ -14,6 +17,7 @@ enum RouterError: LocalizedError {
     case badLogin
     case noToken
     case otherAdminLoggedIn
+    case sessionEnded
     case router(String)
 
     var errorDescription: String? {
@@ -22,6 +26,7 @@ enum RouterError: LocalizedError {
         case .badLogin: return "Wrong email/username or password. After several wrong tries the router locks logins for a few minutes."
         case .noToken: return "Logged in, but the router didn't return a session token. Try again in a minute."
         case .otherAdminLoggedIn: return "Someone is logged in to the router's web page. RouterTop will resume when they log out."
+        case .sessionEnded: return "Router session ended. Reconnecting…"
         case .router(let code): return "The router returned error \(code)."
         }
     }
@@ -35,9 +40,15 @@ final class RouterClient {
     init(host: String) {
         self.host = host
         let cfg = URLSessionConfiguration.ephemeral          // own in-memory cookie jar
-        cfg.timeoutIntervalForRequest = 8
+        cfg.timeoutIntervalForRequest = 15
+        cfg.httpMaximumConnectionsPerHost = 1
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.httpCookieAcceptPolicy = .always
         session = URLSession(configuration: cfg)
+    }
+
+    func close() {
+        session.invalidateAndCancel()
     }
 
     private var base: String { "http://\(host)" }
@@ -92,20 +103,32 @@ final class RouterClient {
 
     /// Logs in. `expectedKey`, when given, must match the router's current key, so the
     /// password is only ever encrypted for the router the caller already verified.
-    func login(user: String, password: String, expectedKey: String? = nil) async throws {
-        let (n, e) = try await publicKey()
+    /// Pass `prefetchedKey` to avoid a redundant `/cgi/getParm` round-trip.
+    func login(user: String, password: String, expectedKey: String? = nil, prefetchedKey: (n: String, e: String)? = nil) async throws {
+        let (n, e): (String, String)
+        if let prefetchedKey {
+            (n, e) = prefetchedKey
+        } else {
+            (n, e) = try await publicKey()
+        }
         if let expectedKey, expectedKey != n { throw RouterError.router("router key changed during login") }
         let name = try Self.rsaEncrypt(user, modulusHex: n, exponentHex: e)
         let auth = try Self.rsaEncrypt(Data(password.utf8).base64EncodedString(), modulusHex: n, exponentHex: e)
-        try await request("/cgi/login?UserName=\(name)&Passwd=\(auth)&Action=1&LoginStatus=0")
+        let loginResp = try await request("/cgi/login?UserName=\(name)&Passwd=\(auth)&Action=1&LoginStatus=0")
 
         let cookies = session.configuration.httpCookieStorage?.cookies(for: URL(string: base)!) ?? []
         guard cookies.contains(where: { $0.name == "JSESSIONID" && !$0.value.isEmpty && $0.value != "deleted" }) else {
+            let cookieNames = cookies.map { "\($0.name)=\($0.value == "deleted" ? "deleted" : "set(\($0.value.count))")" }.joined(separator: ",")
+            log.error("login missing JSESSIONID; cookies=[\(cookieNames, privacy: .public)] body=\(String(loginResp.prefix(200)), privacy: .public)")
             throw RouterError.badLogin
         }
         let page = try await request("/", method: "GET")
-        guard let t = Self.match(#"var token="([^"]+)""#, in: page) else { throw RouterError.noToken }
+        guard let t = Self.match(#"var token="([^"]+)""#, in: page) else {
+            log.error("login succeeded but no token in / response (len=\(page.count))")
+            throw RouterError.noToken
+        }
         token = t
+        log.info("login succeeded")
     }
 
     func logout() async {
@@ -131,7 +154,7 @@ final class RouterClient {
         let text = try await request("/cgi?5", body: "[STAT_ENTRY#0,0,0,0,0,0#0,0,0,0,0,0]0,0\r\n")
         // If our session was kicked out (e.g. someone logged in to the web page),
         // the router answers with its login page instead of data.
-        guard text.contains("[error]") else { token = nil; throw RouterError.router("session ended") }
+        guard text.contains("[error]") else { token = nil; throw RouterError.sessionEnded }
         return try Self.parse(text).map { Self.sample(from: $0) }
     }
 
